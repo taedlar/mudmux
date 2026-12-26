@@ -3,6 +3,7 @@
 add_executable(unit_mudmux
     test_mudmux.cpp
     test_stdin.cpp
+    test_unix_socket.cpp
 )
 
 target_link_libraries(unit_mudmux PRIVATE

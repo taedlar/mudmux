@@ -507,6 +507,11 @@ MUDMUX_EXPORT int mudmux_run (void* context) {
         comm_shutdown_async_file_input();
         comm_shutdown_console(runtime);
         async_runtime_deinit(runtime);
+        for (int slot = comm_max_slot() - 1; slot >= 0; --slot) {
+            comm_abstract_ptr comm(slot, comm_slots_mtx);
+            if (comm && (comm->flags & C_SOCKET_LISTENING))
+                comm_abstract_remove(slot);
+        }
         is_running.store(false);
         mud_logic_thread_id = std::thread::id();
         return EXIT_FAILURE;
