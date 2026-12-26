@@ -8,10 +8,13 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <memory>
 #include <string_view>
 #include <openssl/bio.h>
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #endif
@@ -66,6 +69,71 @@ std::string comm_listener_name(comm_abstract_ptr& listener) {
 }
 
 #ifndef _WIN32
+#ifdef MSG_NOSIGNAL
+static int unix_bio_read(BIO* bio, char* buffer, int length) {
+	BIO_clear_retry_flags(bio);
+	const int result = BIO_read(BIO_next(bio), buffer, length);
+	BIO_copy_next_retry(bio);
+	return result;
+}
+
+static int unix_bio_write(BIO* bio, const char* buffer, int length) {
+	BIO_clear_retry_flags(bio);
+	int fd = -1;
+	if (BIO_get_fd(BIO_next(bio), &fd) < 0)
+		return -1;
+	const int result = static_cast<int>(send(fd, buffer, static_cast<size_t>(length), MSG_NOSIGNAL));
+	if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+		BIO_set_retry_write(bio);
+	return result;
+}
+
+static long unix_bio_ctrl(BIO* bio, int command, long number, void* pointer) {
+	BIO* next = BIO_next(bio);
+	return next ? BIO_ctrl(next, command, number, pointer) : 0;
+}
+
+static BIO* create_unix_socket_bio(socket_fd_t fd) {
+	using method_ptr = std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)>;
+	static const method_ptr method = [] {
+		const int index = BIO_get_new_index();
+		method_ptr result(index < 0 ? nullptr : BIO_meth_new(index | BIO_TYPE_FILTER, "Unix socket without SIGPIPE"), BIO_meth_free);
+		if (!result || !BIO_meth_set_read(result.get(), unix_bio_read) ||
+			!BIO_meth_set_write(result.get(), unix_bio_write) ||
+			!BIO_meth_set_ctrl(result.get(), unix_bio_ctrl))
+			result.reset();
+		return result;
+	}();
+	if (!method)
+		return nullptr;
+	BIO* filter = BIO_new(method.get());
+	if (!filter)
+		return nullptr;
+	BIO* socket_bio = BIO_new_socket(fd, BIO_NOCLOSE);
+	if (!socket_bio) {
+		BIO_free(filter);
+		return nullptr;
+	}
+	BIO_set_close(socket_bio, BIO_CLOSE);
+	return BIO_push(filter, socket_bio);
+}
+#else
+static BIO* create_unix_socket_bio(socket_fd_t fd) {
+#ifdef SO_NOSIGPIPE
+	int enabled = 1;
+	if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+		SPDLOG_ERROR("failed to suppress SIGPIPE on Unix-domain socket {}: {}", fd, strerror(errno));
+		return nullptr;
+	}
+	return BIO_new_socket(fd, BIO_CLOSE);
+#else
+	(void)fd;
+	SPDLOG_ERROR("Unix-domain sockets require MSG_NOSIGNAL or SO_NOSIGPIPE");
+	return nullptr;
+#endif
+}
+#endif
+
 static bool listener_is_unix_socket (BIO* listener_bio) {
 	socket_fd_t fd {INVALID_SOCKET_FD};
 	if (!comm_bio_get_socket_fd(listener_bio, &fd))
@@ -93,8 +161,9 @@ static int accept_unix_listener (BIO* listener_bio) {
 		return -1;
 	}
 
-	BIO* accepted_bio = BIO_new_socket(accepted_fd, BIO_CLOSE);
+	BIO* accepted_bio = create_unix_socket_bio(accepted_fd);
 	if (!accepted_bio) {
+		SPDLOG_ERROR("failed to create BIO for accepted Unix-domain socket");
 		close(accepted_fd);
 		return -1;
 	}
@@ -105,10 +174,26 @@ static int accept_unix_listener (BIO* listener_bio) {
 }
 
 static int create_unix_listener (async_runtime_t* runtime, const char* accept_name, const char* path) {
+#if !defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+	SPDLOG_ERROR("Unix-domain sockets require MSG_NOSIGNAL or SO_NOSIGPIPE");
+	(void)runtime;
+	(void)accept_name;
+	(void)path;
+	return -1;
+#endif
 	if (std::strlen(path) >= sizeof(sockaddr_un::sun_path)) {
 		SPDLOG_ERROR("Unix-domain socket path is too long for {}", accept_name);
 		return -1;
 	}
+
+	std::error_code path_error;
+	const auto absolute_path = std::filesystem::absolute(path, path_error);
+	if (path_error) {
+		SPDLOG_ERROR("failed to resolve Unix-domain listener {}: {}", accept_name, path_error.message());
+		return -1;
+	}
+	auto path_owner = std::make_unique<comm_unix_listener_path>();
+	path_owner->path = absolute_path.string();
 
 	const socket_fd_t listener_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (listener_fd == INVALID_SOCKET_FD) {
@@ -124,14 +209,36 @@ static int create_unix_listener (async_runtime_t* runtime, const char* accept_na
 	address.sun_family = AF_UNIX;
 	std::strncpy(address.sun_path, path, sizeof(address.sun_path) - 1);
 	const socklen_t address_length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + std::strlen(address.sun_path) + 1);
-	if (bind(listener_fd, reinterpret_cast<const sockaddr*>(&address), address_length) != 0 || listen(listener_fd, SOMAXCONN) != 0) {
+	if (bind(listener_fd, reinterpret_cast<const sockaddr*>(&address), address_length) != 0) {
 		SPDLOG_ERROR("failed to bind Unix-domain listener {}: {}", accept_name, strerror(errno));
+		close(listener_fd);
+		return -1;
+	}
+
+	struct stat status {};
+	if (lstat(path_owner->path.c_str(), &status) != 0) {
+		SPDLOG_ERROR("failed to identify bound Unix-domain listener {}: {}", accept_name, strerror(errno));
+		close(listener_fd);
+		return -1;
+	}
+	if (!S_ISSOCK(status.st_mode)) {
+		SPDLOG_ERROR("bound Unix-domain listener path {} was replaced", accept_name);
+		close(listener_fd);
+		return -1;
+	}
+	path_owner->device = status.st_dev;
+	path_owner->inode = status.st_ino;
+	std::unique_ptr<comm_unix_listener_path, decltype(&comm_unix_listener_path_remove)>
+		owned_path(path_owner.release(), comm_unix_listener_path_remove);
+	if (listen(listener_fd, SOMAXCONN) != 0) {
+		SPDLOG_ERROR("failed to listen on Unix-domain listener {}: {}", accept_name, strerror(errno));
 		close(listener_fd);
 		return -1;
 	}
 
 	BIO* listener_bio = BIO_new_socket(listener_fd, BIO_CLOSE);
 	if (!listener_bio) {
+		SPDLOG_ERROR("failed to create BIO for Unix-domain listener {}", accept_name);
 		close(listener_fd);
 		return -1;
 	}
@@ -139,6 +246,10 @@ static int create_unix_listener (async_runtime_t* runtime, const char* accept_na
 	if (slot < 0) {
 		BIO_free(listener_bio);
 		return -1;
+	}
+	{
+		comm_abstract_ptr listener(slot, comm_slots_mtx);
+		listener->unix_listener_path = owned_path.release();
 	}
 	if (async_runtime_add(runtime, listener_fd, EVENT_READ, slot_to_context(slot)) < 0) {
 		SPDLOG_ERROR("failed to register Unix-domain listener {}", accept_name);

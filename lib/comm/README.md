@@ -68,8 +68,6 @@ BIO_write(wbio, data, len);
 
 ## Hook-Based Input Routing
 
-## Hook-Based Input Routing
-
 All input events — regardless of source — are delivered via `HOOK_MESSAGE_INBOUND`:
 
 ```c
@@ -188,8 +186,18 @@ transport:
 ```
 
 Supported listener schemes are `tcp://host:port` and, on POSIX platforms,
-`unix:///path/to/socket`. Unix-domain socket paths must not already exist;
-mudmux removes its socket path when the listener is shut down.
+`unix:///path/to/socket`. Unix-domain socket paths must not already exist,
+including stale socket files; mudmux never replaces them automatically. On
+shutdown or startup rollback it removes the socket path only if it still
+matches the recorded device and inode. After an unclean exit, an administrator
+must remove any stale path before restarting.
+
+Place the socket in a directory controlled by the server administrator. Socket
+access is governed by the directory and filesystem permissions and the process
+umask, subject to platform behavior. The pathname identity check does not
+protect against concurrent changes by someone who can modify the containing
+directory. Unix-domain socket writes do not raise SIGPIPE when a client
+disconnects.
 
 Each listen address occupies a unique slot for inbound message routing.
 

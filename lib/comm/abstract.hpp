@@ -8,12 +8,24 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#ifndef _WIN32
+#include <string>
+#include <sys/types.h>
+#endif
 
 #include "async/async_runtime.h"
 
 typedef struct inbound_buffer_s inbound_buffer_t;
 typedef struct outbound_buffer_s outbound_buffer_t;
 typedef struct comm_websocket_state_s comm_websocket_state_t;
+#ifndef _WIN32
+struct comm_unix_listener_path {
+    std::string path;
+    dev_t device;
+    ino_t inode;
+};
+void comm_unix_listener_path_remove(comm_unix_listener_path* path);
+#endif
 
 typedef struct comm_abstract_s {
     BIO *rbio; // could be null or equal to wbio for bidirectional sockets
@@ -23,6 +35,9 @@ typedef struct comm_abstract_s {
     outbound_buffer_t* outbound;
     outbound_buffer_t* websocket_upgrade_barrier;
     comm_websocket_state_t* websocket;
+#ifndef _WIN32
+    comm_unix_listener_path* unix_listener_path;
+#endif
     uint64_t generation; // changes each time this numeric slot is assigned
     uint32_t flags;
     struct client_capabilities_s { // bitfields of client capabilities (negotiated via TELNET or other protocols)
